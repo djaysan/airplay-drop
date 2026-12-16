@@ -347,6 +347,16 @@ class PlayError(RuntimeError):
     self.status = status
 
 
+# 403 with no password challenge: smart TVs with built-in AirPlay 2 (Samsung)
+# only talk to senders that pair with them; we speak unpaired AirPlay 1 video
+FORBIDDEN_HINT = ('The receiver refused the connection (HTTP 403). Smart TVs with '
+                  'built-in AirPlay 2, like Samsung, only accept senders that pair '
+                  'with them, which AirPlay Drop does not do. It works with Apple TV '
+                  'and receiver apps like AirPin or AirScreen. On an Apple TV, set '
+                  'Settings > AirPlay and HomeKit > Allow Access to '
+                  '"Anyone on the Same Network".')
+
+
 def _digest_header(method, uri, challenge, password, username='AirPlay', cnonce=None):
   # minimal RFC 2617 digest auth — this is how receivers enforce the
   # "AirPlay password" (AirPin: settings -> password/verification)
@@ -414,6 +424,8 @@ def play(ip, port, url, start=0.0):
               f'Response headers: {hdrs}\n'
               f'Body: {data[:500] or "(empty)"}\n'
               f'Sent URL: {url}')
+    if status == 403:
+      detail = f'{FORBIDDEN_HINT}\n\n{detail}'
     raise PlayError(status, detail)
 
 
@@ -461,6 +473,8 @@ def main():
     if hdrs.get('WWW-Authenticate'):
       print(f'WWW-Authenticate: {hdrs["WWW-Authenticate"]}  (receiver is password-protected)')
     print(data[:2000] or '(empty body)')
+    if status == 403:
+      print(f'\n{FORBIDDEN_HINT}')
     return
 
   if not args.video:

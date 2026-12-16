@@ -11,7 +11,7 @@
 
 ---
 
-AirPlay Drop sends local video files (MKV, MP4, AVI and friends) from your Mac to any AirPlay video receiver: Apple TV style boxes, smart TVs, or Android devices running receiver apps like AirPin or AirScreen. No screen mirroring, no lag: the receiver streams the file directly and plays it with its own hardware.
+AirPlay Drop sends local video files (MKV, MP4, AVI and friends) from your Mac to any AirPlay video receiver: Apple TV style boxes, or Android TVs and devices running receiver apps like AirPin or AirScreen. No screen mirroring, no lag: the receiver streams the file directly and plays it with its own hardware.
 
 <p align="center">
   <img src="screenshots/app.png" width="820" alt="AirPlay Drop main window">
@@ -45,7 +45,9 @@ Apple Silicon (M1 and later) only. On an Intel Mac, install from source below.
 
 - macOS (Apple Silicon or Intel)
 - Python 3.10+ ([python.org](https://www.python.org/downloads/) build recommended)
-- An AirPlay video receiver on the same network
+- An AirPlay video receiver on the same network: an Apple TV, or a receiver app like AirPin or AirScreen
+
+Smart TVs with built-in AirPlay 2, like Samsung, do not work: they only accept senders that pair with them, which AirPlay Drop does not do, so they refuse playback with an HTTP 403 error.
 
 The interface is a native WebKit window (dark glass, macOS style) driven by a small Python backend. No Electron, no browser tab.
 
