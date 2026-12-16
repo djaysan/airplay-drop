@@ -4,6 +4,7 @@
 # discovery, auth and transcoding logic lives in airplay-play.py (imported
 # below as `core`). Run:  python3 airplay-app.py [optional video file]
 
+import atexit
 import base64
 import hashlib
 import importlib.util
@@ -26,6 +27,7 @@ _spec.loader.exec_module(core)
 
 CONFIG = Path.home() / '.airplay-drop.json'
 THUMBS = Path.home() / '.airplay-drop-thumbs'
+VIDEO_EXTS = ('.mkv', '.mp4', '.avi', '.mov', '.m4v', '.webm', '.ts', '.wmv', '.flv')
 VIDEO_TYPES = ('Video files (*.mkv;*.mp4;*.avi;*.mov;*.m4v;*.webm;*.ts;*.wmv;*.flv)',
                'All files (*.*)')
 
@@ -67,7 +69,8 @@ class Api:
     self.paused = False
     self.server = None
     self.transcoder = None
-    self.offset = 0.0      # seconds cut off the front in live-subs mode
+    self.offset = 0.0      # seconds cut off the front in live mode (Smooth / Subtitles)
+    self.opts = {}         # the last play() options, for a restart after a seek
     self.total = 0.0
     self._save_tick = 0
 
@@ -92,6 +95,26 @@ class Api:
   def win_minimize(self):
     self.window.minimize()
 
+  def win_drag(self):
+    # mousedown on the title areas (ui.html). pywebview's own drag regions place
+    # the window from the page's screenX/Y, which on macOS lands it away from
+    # the cursor (other displays, display origins), so instead the window follows
+    # the real mouse in Cocoa's own coordinates until the button is released.
+    # Its own thread: a bridge handler must never block (window freeze).
+    threading.Thread(target=self._follow_mouse, daemon=True).start()
+
+  def _follow_mouse(self):
+    import time
+    import AppKit
+    from PyObjCTools import AppHelper
+    win = self.window.native
+    start, origin = AppKit.NSEvent.mouseLocation(), win.frame().origin
+    while AppKit.NSEvent.pressedMouseButtons() & 1:
+      m = AppKit.NSEvent.mouseLocation()
+      AppHelper.callAfter(win.setFrameOrigin_, AppKit.NSPoint(
+        origin.x + m.x - start.x, origin.y + m.y - start.y))
+      time.sleep(1 / 120)
+
   # ---------- boot / devices ----------
 
   def boot(self):
@@ -99,7 +122,8 @@ class Api:
     file_info = None
     if last and Path(last).exists():
       file_info = self.set_file(last, add_history=False)
-    return {'recent': self.recent(), 'file': file_info}
+    return {'recent': self.recent(), 'file': file_info,
+            'smooth': bool(self.cfg.get('smooth'))}
 
   def scan(self):
     self.devices = core.discover()
@@ -128,15 +152,30 @@ class Api:
     src = Path(path)
     if not src.exists():
       return {'error': f'File not found: {src.name}'}
+    eps = [src]
+    if src.is_dir():
+      # a dropped series folder: all its episodes go into Recent (first one on
+      # top) and the first one not watched to the end loads
+      eps = sorted((p for p in src.rglob('*') if p.suffix.lower() in VIDEO_EXTS
+                    and not p.name.startswith('.') and 'sample' not in p.name.lower()),
+                   key=lambda p: str(p).lower())
+      if not eps:
+        return {'error': f'No videos in {src.name}'}
+      positions = self.cfg.get('positions', {})
+
+      def watched(p):
+        at, dur = positions.get(str(p), [0, 0])
+        return dur and at >= dur * 0.95
+      src = next((p for p in eps if not watched(p)), eps[0])
     self.file = src
     self._make_thumb(src)
     if add_history:
       hist = self.cfg.setdefault('history', [])
-      sp = str(src)
-      if sp in hist:
-        hist.remove(sp)
-      hist.insert(0, sp)
-      del hist[20:]
+      for p in reversed(eps):
+        if str(p) in hist:
+          hist.remove(str(p))
+        hist.insert(0, str(p))
+      del hist[max(20, len(eps)):]
       save_config(self.cfg)
     pos, dur = self.cfg.get('positions', {}).get(str(src), [0, 0])
     return {'path': str(src), 'name': src.name,
@@ -188,19 +227,33 @@ class Api:
       return {'error': 'prepare', 'detail': 'No AirPlay device. Is the receiver app running?'}
     name, ip, port = self.device
     src = self.file
+    self.opts = dict(opts)
     resume = float(opts.get('resume') or 0)
     track = int(opts.get('track') or 0)
     self.offset = 0.0
     try:
+      if self.playing:
+        # stop the receiver before its stream goes away, like Apple's senders:
+        # deleting the stream under a playing AirPin wedged it (16 Dec)
+        try:
+          core.airplay_request(ip, port, 'POST', '/stop', timeout=2)
+        except OSError:
+          pass
       self._kill_transcoder()
       self.total = core.duration_of(src)
-      if opts.get('subs'):
-        # Airflow-style: burn subs while streaming, starts in seconds
-        hls, self.transcoder = core.burn_subs_live(src, int(resume), track)
-        self.cfg.setdefault('subtracks', {})[str(src)] = track
+      self.cfg['smooth'] = bool(opts.get('smooth'))
+      if opts.get('subs') or opts.get('smooth'):
+        # Airflow-style: transcode while streaming, starts in seconds
+        hls, self.transcoder = core.live_stream(
+          src, int(resume), track, subs=bool(opts.get('subs')),
+          smooth=self.cfg['smooth'])
+        if opts.get('subs'):
+          self.cfg.setdefault('subtracks', {})[str(src)] = track
         self.offset = float(int(resume))
         core.OneFileHandler.file_path = hls
-        url_name, frac = 'index.m3u8', 0.0
+        # a new URL per stream: AirPin ignores a /play for the URL it already
+        # shows, so another video from 0:00 would never start
+        url_name, frac = f'index.m3u8?s={hls.name}', 0.0
       else:
         played = core.remux(src) if opts.get('fix_audio') else src
         core.OneFileHandler.file_path = played
@@ -221,6 +274,8 @@ class Api:
       return {'error': 'prepare', 'detail': str(e) or 'Failed.'}
     except subprocess.CalledProcessError:
       return {'error': 'prepare', 'detail': 'ffmpeg failed. Try without subtitles or audio fix.'}
+    except Exception as e:  # never fail silently: the page would wait forever
+      return {'error': 'prepare', 'detail': f'{type(e).__name__}: {e}'}
     self.playing, self.paused = True, False
     self.cfg['device'] = name
     self.cfg['password'] = core.airplay_request.password
@@ -250,29 +305,36 @@ class Api:
       except OSError:
         pass
 
+  def _seek_to(self, pos):
+    # pos = seconds on the file's own timeline. Direct play: the receiver seeks.
+    # Live (Smooth / Subtitles): only what the Mac has converted exists, so a jump
+    # outside it starts the conversion again from there (~2 s), like Resume does.
+    _, ip, port = self.device
+    rel = pos - self.offset
+    if self.transcoder and not 0 <= rel < core.hls_seconds(core.OneFileHandler.file_path) - 8:
+      return self.play(dict(self.opts, resume=pos))
+    try:
+      core.airplay_request(ip, port, 'POST', f'/scrub?position={max(rel, 0):.3f}')
+    except OSError:
+      pass
+
   def skip(self, delta):
     if not (self.device and self.playing):
       return
     _, ip, port = self.device
     try:
       status, data, _ = core.airplay_request(ip, port, 'GET', '/scrub')
-      import re
-      d = dict(re.findall(r'(\w+): ([\d.]+)', data)) if status == 200 else {}
-      pos = float(d.get('position', 0))
-      core.airplay_request(ip, port, 'POST', f'/scrub?position={max(pos + delta, 0):.3f}')
     except OSError:
-      pass
+      return
+    import re
+    d = dict(re.findall(r'(\w+): ([\d.]+)', data)) if status == 200 else {}
+    return self._seek_to(max(self.offset + float(d.get('position', 0)) + delta, 0))
 
   def seek_frac(self, frac):
-    # fraction of the full timeline -> receiver timeline (minus live-subs offset)
+    # fraction of the full timeline, from a click on the bar
     if not (self.device and self.playing and self.total):
       return
-    target = max(self.total * float(frac) - self.offset, 0)
-    _, ip, port = self.device
-    try:
-      core.airplay_request(ip, port, 'POST', f'/scrub?position={target:.3f}')
-    except OSError:
-      pass
+    return self._seek_to(self.total * float(frac))
 
   def status(self):
     st = {'playing': self.playing, 'paused': self.paused,
@@ -300,23 +362,38 @@ class Api:
   def _kill_transcoder(self):
     if self.transcoder:
       self.transcoder.kill()
+      self.transcoder.wait(timeout=5)  # gone before a new stream starts
       self.transcoder = None
 
 
 def main():
+  # conversions left by an app that was force-quit: they only burn CPU now
+  subprocess.run(['pkill', '-f', 'ffmpeg .*airplay-hls'], capture_output=True)
   api = Api()
+  # Cmd+Q and the Dock's Quit skip win_close: the conversion must still stop
+  atexit.register(api._kill_transcoder)
   window = webview.create_window(
     'AirPlay Drop', str(BASE / 'ui.html'),
     js_api=api, width=1020, height=660, min_size=(860, 560),
     frameless=True, easy_drag=False, background_color='#131315')
   api.window = window
-  if len(sys.argv) > 1:
-    # file passed by the .app droplet: preload it once the UI is up
-    def preload():
+
+  def ready():
+    # pywebview 6 hands a dropped file's full path only to a drop handler set
+    # from Python (the page's own listener never sees it), so the drop zone's
+    # drop is handled here and the result pushed to the page
+    from webview.dom import DOMEventHandler
+
+    def on_drop(e):
+      files = e.get('dataTransfer', {}).get('files', [])
+      path = next((f['pywebviewFullPath'] for f in files if f.get('pywebviewFullPath')), None)
+      info = api.set_file(path) if path else {'error': 'Could not read the dropped file. Use Select Video instead.'}
+      window.evaluate_js(f'applyFile({json.dumps(info)})')
+    window.dom.get_element('#dropzone').events.drop += DOMEventHandler(on_drop, True, True)
+    if len(sys.argv) > 1:
+      # file passed by the .app droplet: preload it once the UI is up
       api.set_file(sys.argv[1])
-    webview.start(preload)
-  else:
-    webview.start()
+  webview.start(ready)
 
 
 if __name__ == '__main__':

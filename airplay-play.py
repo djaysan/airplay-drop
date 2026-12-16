@@ -219,35 +219,51 @@ def burn_subs(src, track=0):
   return out
 
 
-def burn_subs_live(src, start=0, track=0):
-  # the Airflow way: transcode + burn subs on the fly into an HLS stream the
-  # receiver plays while it's still being made — playback starts in seconds.
+def live_stream(src, start=0, track=0, subs=True, smooth=False):
+  # the Airflow way: transcode on the fly into an HLS stream the receiver
+  # plays while it's still being made — playback starts in seconds.
+  # subs = burn subtitles in; smooth = 720p at 4 Mbps, light enough for a
+  # cheap receiver chip and its Wi-Fi (the Mac does the heavy lifting).
   # start = resume position in seconds (subs are extracted with the same
   # offset so they stay in sync). Returns (hls_dir, transcoder_process).
   ff = ffmpeg_path()
-  sub_tmp = extract_subs(src, start, track)
-  hls = Path(tempfile.gettempdir()) / 'airplay-hls'
-  shutil.rmtree(hls, ignore_errors=True)
-  hls.mkdir()
+  vf = ["scale=-2:'min(720,ih)'"] if smooth else []  # never upscale
+  if subs:
+    vf.append(f'subtitles={extract_subs(src, start, track)}')
+  # a fresh folder per stream: a conversion that outlived its app (or a seek's
+  # killed one) can never write into the new stream; older folders are cleared
+  for old in Path(tempfile.gettempdir()).glob('airplay-hls*'):
+    shutil.rmtree(old, ignore_errors=True)
+  hls = Path(tempfile.mkdtemp(prefix='airplay-hls-'))
   proc = subprocess.Popen(
     [ff, '-y', '-loglevel', 'error',
      *(['-ss', str(start)] if start else []),
      '-i', str(src),
-     '-vf', f'subtitles={sub_tmp}',
-     '-c:v', 'h264_videotoolbox', '-b:v', '6000k',
+     *(['-vf', ','.join(vf)] if vf else []),
+     '-c:v', 'h264_videotoolbox', '-b:v', '4000k' if smooth else '6000k',
      '-c:a', 'aac', '-b:a', '192k',
      '-f', 'hls', '-hls_time', '4', '-hls_playlist_type', 'event',
-     '-hls_segment_filename', str(hls / 'seg%05d.ts'),
+     # the stream's own folder name in the segment names: a new stream (another
+     # video, a seek) never reuses an old segment URL
+     '-hls_segment_filename', str(hls / f'seg-{hls.name}-%05d.ts'),
      str(hls / 'index.m3u8')])
   # wait until the playlist and a couple of segments exist before playing
   for _ in range(120):
     if (hls / 'index.m3u8').exists() and len(list(hls.glob('seg*.ts'))) >= 2:
       return hls, proc
     if proc.poll() is not None:
-      sys.exit('Transcoder stopped unexpectedly — try without subtitles.')
+      sys.exit('Transcoder stopped unexpectedly. Try without Subtitles or Smooth.')
     time.sleep(0.5)
   proc.kill()
-  sys.exit('Transcoder too slow to start — try without subtitles.')
+  sys.exit('Transcoder too slow to start. Try without Subtitles or Smooth.')
+
+
+def hls_seconds(hls):
+  # how much of a live stream exists so far: its playlist's segment lengths added up
+  try:
+    return sum(map(float, re.findall(r'#EXTINF:([\d.]+)', (Path(hls) / 'index.m3u8').read_text())))
+  except OSError:
+    return 0.0
 
 
 # ---------- HTTP server with Range support ----------
@@ -272,8 +288,9 @@ class OneFileHandler(http.server.BaseHTTPRequestHandler):
 
   def _target(self):
     base = Path(self.file_path)
-    if not base.is_dir():
+    if base.is_file():
       return base  # single-file mode: any path serves the file
+    # (a stream folder already deleted after a switch: nothing matches, 404)
     # HLS mode: flat directory, basename only — no path traversal possible
     name = Path(urllib.parse.unquote(self.path.split('?')[0])).name
     p = base / name

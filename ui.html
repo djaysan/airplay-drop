@@ -233,6 +233,7 @@
     padding: 8px 16px; border-radius: 999px; cursor: pointer;
   }
   .btn-ghost:hover { background: rgba(255,255,255,.14); }
+  #otherBtn { margin-top: 6px; }
 
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -240,19 +241,19 @@
 <body>
 
 <aside class="sidebar">
-  <div class="lights pywebview-drag-region">
+  <div class="lights drag-region">
     <button class="r" onclick="api().win_close()" title="Close" aria-label="Close"></button>
     <button class="y" onclick="api().win_minimize()" title="Minimize" aria-label="Minimize"></button>
     <button class="g" tabindex="-1" aria-hidden="true"></button>
   </div>
-  <div class="brand pywebview-drag-region"><img src="icon/icon_1024.png" alt=""><b>AirPlay Drop</b></div>
+  <div class="brand drag-region"><img src="icon/icon_1024.png" alt=""><b>AirPlay Drop</b></div>
   <div class="side-label">Recent media</div>
   <div id="recent"></div>
   <div class="side-bottom"><span class="dot" id="devdot"></span><span id="devstatus">No device</span></div>
 </aside>
 
 <main class="content">
-  <div class="topbar pywebview-drag-region">
+  <div class="topbar drag-region">
     <span class="chip">
       <svg width="11" height="13" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true"><polygon points="7,0 0,8 5,8 4,14 12,5.5 6.5,5.5"/></svg>
       Local Network
@@ -279,6 +280,7 @@
     <h2 id="dzTitle">Drop a video to play</h2>
     <p id="dzSub">Drag any MKV, MP4 or AVI from Finder. It streams straight to your receiver, subtitles included.</p>
     <button class="btn-primary" id="mainBtn" onclick="mainAction(event)">Select Video</button>
+    <button class="btn-ghost" id="otherBtn" onclick="pickOther(event)" hidden>Choose another</button>
   </div>
 
   <div class="cards">
@@ -308,6 +310,7 @@
     <div class="card c-stream">
       <div class="head">
         <svg width="14" height="17" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true"><polygon points="7,0 0,8 5,8 4,14 12,5.5 6.5,5.5"/></svg>
+        <button class="toggle" id="smoothToggle" onclick="toggleSmooth()" aria-label="Smooth on or off"><i></i></button>
       </div>
       <div class="k">Stream</div>
       <div class="v" id="streamV">Direct <small>· no transcoding</small></div>
@@ -348,7 +351,7 @@ const $ = id => document.getElementById(id);
 const api = () => window.pywebview.api;
 
 let fileInfo = null;       // {path, name, total, tracks, track, resume, thumb}
-let subsOn = false, audioOn = false;
+let subsOn = false, audioOn = false, smoothOn = false;
 let playing = false, paused = false;
 let lastResume = 0;
 
@@ -358,11 +361,20 @@ const fmt = s => {
 };
 const setStatus = t => $('statusline').textContent = t || '';
 
+/* ---------- window drag (native, see win_drag in airplay-app.py) ---------- */
+document.addEventListener('mousedown', e => {
+  if (e.button === 0 && e.target.closest('.drag-region') && !e.target.closest('button, select, input')) {
+    e.preventDefault();
+    api().win_drag();
+  }
+});
+
 /* ---------- boot ---------- */
 window.addEventListener('pywebviewready', async () => {
   const s = await api().boot();
   renderRecent(s.recent);
   if (s.file) applyFile(s.file);
+  if (s.smooth) toggleSmooth();
   scan();
   setInterval(poll, 2000);
 });
@@ -404,12 +416,10 @@ document.addEventListener('click', e => {
 const dz = $('dropzone');
 dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('over'); });
 dz.addEventListener('dragleave', () => dz.classList.remove('over'));
-dz.addEventListener('drop', async e => {
+// the dropped file itself is read on the Python side (on_drop in airplay-app.py)
+dz.addEventListener('drop', e => {
   e.preventDefault(); dz.classList.remove('over');
-  const f = e.dataTransfer.files[0];
-  const p = f && (f.pywebviewFullPath || f.path);
-  if (p) applyFile(await api().set_file(p));
-  else setStatus('Could not read the dropped path. Use Select Video instead.');
+  setStatus('Loading...');
 });
 async function browse(e) {
   if (e && e.target.closest('button')) return; // main button handles itself
@@ -421,9 +431,16 @@ async function mainAction(e) {
   if (!fileInfo) { const info = await api().browse(); if (info) applyFile(info); return; }
   startPlay();
 }
+async function pickOther(e) {
+  e.stopPropagation();
+  const info = await api().browse();
+  if (info) applyFile(info);
+}
 function applyFile(info) {
   if (!info || info.error) { setStatus(info ? info.error : ''); return; }
   fileInfo = info;
+  $('otherBtn').hidden = false;
+  setStatus('');
   $('dzTitle').textContent = info.name;
   $('dzSub').textContent = info.total ? `${fmt(info.total)} · drop another file to switch` : 'drop another file to switch';
   $('mainBtn').textContent = '▶ Play';
@@ -441,12 +458,22 @@ function applyFile(info) {
 }
 
 /* ---------- toggles ---------- */
+function streamText() {
+  $('streamV').innerHTML = smoothOn
+    ? 'Smooth <small>· 720p made on the Mac, for slow receivers</small>'
+    : subsOn
+      ? 'Live transcode <small>· subtitles burned in</small>'
+      : 'Direct <small>· no transcoding</small>';
+}
 function toggleSubs() {
   subsOn = !subsOn;
   $('subsToggle').classList.toggle('on', subsOn);
-  $('streamV').innerHTML = subsOn
-    ? 'Live transcode <small>· subtitles burned in</small>'
-    : 'Direct <small>· no transcoding</small>';
+  streamText();
+}
+function toggleSmooth() {
+  smoothOn = !smoothOn;
+  $('smoothToggle').classList.toggle('on', smoothOn);
+  streamText();
 }
 function toggleAudio() {
   audioOn = !audioOn;
@@ -471,10 +498,10 @@ function startPlay() {
 async function doPlay(resumeSec) {
   lastResume = resumeSec;
   $('mainBtn').disabled = true;
-  setStatus(subsOn ? 'Starting subtitled stream...' : 'Starting...');
+  setStatus(subsOn || smoothOn ? 'Starting live stream...' : 'Starting...');
   const r = await api().play({
     subs: subsOn, track: Math.max($('trackSel').selectedIndex, 0),
-    fix_audio: audioOn, resume: resumeSec,
+    fix_audio: audioOn, smooth: smoothOn, resume: resumeSec,
   });
   $('mainBtn').disabled = false;
   if (r.need_password) { askPassword(r.rejected); return; }
@@ -533,7 +560,9 @@ $('track').addEventListener('click', async e => {
   if (!playing) return;
   const rect = $('track').getBoundingClientRect();
   const frac = Math.min(Math.max((e.clientX - rect.left) / rect.width, 0), 1);
-  await api().seek_frac(frac);
+  setStatus('Seeking...');
+  const r = await api().seek_frac(frac);
+  setStatus(r && r.error ? `Seek failed: ${r.detail}` : `Playing on ${devices[deviceSel] ? devices[deviceSel].name : ''}`);
 });
 function copyErr(btn) {
   navigator.clipboard.writeText($('errpre').textContent);

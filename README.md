@@ -32,12 +32,14 @@ Apple Silicon (M1 and later) only. On an Intel Mac, install from source below.
 ## Features
 
 - **Drag and drop** any video onto the window or the Dock icon
+- **Season folders**: drop a whole folder and every episode lands in the Recent list, with the next unwatched one ready to play
 - **Device picker** with automatic discovery (Bonjour) and one-click rescan
 - **Live subtitle burn-in**: subtitles are rendered into the picture while streaming (HLS), so playback starts in about 2 seconds, even for a full movie
 - **Subtitle track picker**: choose between all embedded tracks (or a sidecar `.srt`), remembered per file
 - **Resume**: per-file playback positions with a "Resume from 1:23:45?" prompt
 - **Recent list** with progress bars showing where you left off
 - **Fix audio** option: quick repack for files whose audio codec (DTS etc.) the receiver cannot decode
+- **Smooth** mode: the Mac converts the video to a light 720p stream while it plays, for slow receivers (cheap Android projectors and TV boxes) that stutter on big files. Seeking still works
 - **Password support** for protected receivers (AirPlay digest auth), remembered after first entry
 - Pause, seek, and stop, straight from the window
 
@@ -85,6 +87,7 @@ AirPlay video is a simple protocol: the sender POSTs a URL to the receiver, and 
 
 - **Password box appears**: your receiver has an AirPlay password set (AirPin: Settings, password/verification). Type it once; it is remembered.
 - **Video plays but no sound**: the audio track is a codec your receiver cannot decode. Tick **Fix audio** and play again (a one-time repack, cached next to the file).
+- **Video stutters or drops**: the receiver's chip or Wi-Fi can't keep up with the file. Turn on **Smooth** on the Stream card.
 - **No devices found**: make sure the receiver app is running and both devices are on the same network/VLAN.
 - **Volume slider?** There is none: most receivers ignore AirPlay volume commands for video, so use the device or remote volume.
 - Any other failure shows an error window with a **Copy error** button; paste that into a GitHub issue.
